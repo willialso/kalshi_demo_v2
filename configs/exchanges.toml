@@ -1,0 +1,25 @@
+# Exchange Configuration for Kalshi Demo V3
+# Deribit-only configuration
+
+[deribit]
+name = "Deribit"
+enabled = true
+base_url = "https://www.deribit.com/api/v2"
+options_trading = true
+spot_trading = true
+public_feeds_only = true
+# Public feeds only - no authentication needed
+
+[kalshi]
+name = "Kalshi"
+enabled = true
+base_url = "https://api.elections.kalshi.com/trade-api/v2"
+# Kalshi markets endpoint is public (no auth required for read-only)
+# Private key only needed for authenticated endpoints (portfolio, orders, etc.)
+public_feeds_only = true
+# Optional: Set KALSHI_PRIVATE_KEY_PATH environment variable if you have credentials
+# For public market data, no credentials needed
+private_key_path = "configs/kalshi_private_key.pem"  # Relative to project root
+private_key_path_env = "KALSHI_PRIVATE_KEY_PATH"  # Or set via env var
+private_key_env = "KALSHI_PRIVATE_KEY"  # Or set directly via env var
+
