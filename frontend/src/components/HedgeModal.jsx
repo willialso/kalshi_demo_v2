@@ -35,64 +35,33 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
   // Use choice data if provided (for "how" events), otherwise use event data
   const displayEvent = choice || event
   
-  // Use base ticker (series ticker) instead of full market_ticker with strike appended
-  // For "how" events, use base ticker (e.g., "KXBTCMINY-25") and let backend use threshold_price
-  // For "when will" events, we still need the date part, so use first two parts of market_ticker
-  let eventTicker = null
-  
-  if (choice?.market_ticker) {
-    // Extract base ticker from market_ticker
-    // Full ticker format: "KXBTCMINY-25-2-DEC31-80000" or "KXBTCMAXY-25-DEC31-129999.99"
-    // Base ticker: "KXBTCMINY-25" (first two parts, series + year)
-    const parts = choice.market_ticker.split('-')
-    if (parts.length >= 2) {
-      // Use first two parts: series ticker + year (e.g., "KXBTCMINY-25")
-      eventTicker = parts[0] + '-' + parts[1]
-    } else {
-      // Fallback to first part only
-      eventTicker = parts[0]
-    }
-    // threshold_price is already in choice.price_threshold or will be extracted from choice.label
-  } else if (choice?.event_ticker) {
-    // Use choice's event_ticker (should be base ticker)
-    eventTicker = choice.event_ticker
-  } else if (event?.event_ticker) {
-    // Use event's event_ticker
-    eventTicker = event.event_ticker
-  } else if (event?.market_id) {
-    // Final fallback to market_id
-    eventTicker = event.market_id
-  }
-  
-  // For "how" events without choices, extract series ticker if it's a full market ticker
-  // Also handle "when will" events (KXBTCMAX150)
-  // Only apply this to "how" and "when" events, not simple events like "Will BTC price"
-  const isHowEvent = eventTicker && (
-    eventTicker.startsWith('KXBTCMAXY-') || 
-    eventTicker.startsWith('KXBTCMINY-')
-  )
-  const isWhenEvent = eventTicker && (
-    eventTicker.startsWith('KXBTCMAX150-') ||
-    eventTicker.startsWith('KXBTCMAX150')
+  // Preserve selected choice ticker to avoid frontend/backend contract mismatches.
+  const choiceTicker = choice?.market_ticker || choice?.ticker || null
+  const eventTicker = (
+    choice?.event_ticker ||
+    event?.event_ticker ||
+    choiceTicker ||
+    event?.market_id ||
+    null
   )
   
-  if ((isHowEvent || isWhenEvent) && eventTicker.includes('-') && eventTicker.split('-').length > 2 && !choice) {
-    // Market ticker like "KXBTCMAXY-25-DEC31-129999.99" -> base ticker "KXBTCMAXY-25"
-    // Or "KXBTCMAX150-25-DEC31" -> base ticker "KXBTCMAX150-25"
-    const parts = eventTicker.split('-')
-    if (parts.length >= 2) {
-      eventTicker = parts[0] + '-' + parts[1]
-    } else {
-      eventTicker = parts[0]
+  const toProbabilityValue = (primary, fallback) => {
+    if (primary !== null && primary !== undefined && primary !== '') {
+      const value = Number(primary)
+      if (!Number.isNaN(value)) return value
     }
+    if (fallback !== null && fallback !== undefined && fallback !== '') {
+      const value = Number(fallback)
+      if (!Number.isNaN(value)) return value
+    }
+    return null
   }
-  // For other events (like "Will BTC price" KXBTC2025100), keep full ticker
   
   // Get YES/NO prices for display
-  const yesPrice = choice?.yes_probability || event?.yes_probability || 50
-  const noPrice = choice?.no_probability || event?.no_probability || 50
-  const yesPriceCents = Math.round(yesPrice)
-  const noPriceCents = Math.round(noPrice)
+  const yesPrice = toProbabilityValue(choice?.yes_probability, event?.yes_probability)
+  const noPrice = toProbabilityValue(choice?.no_probability, event?.no_probability)
+  const yesPriceCents = yesPrice !== null ? Math.round(yesPrice) : null
+  const noPriceCents = noPrice !== null ? Math.round(noPrice) : null
 
   // Calculate duration from settlement date
   const calculateDuration = () => {
@@ -214,6 +183,38 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
     return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
   }
 
+  const getIsoDateOnly = (rawDate) => {
+    if (!rawDate) return null
+    const dateStr = String(rawDate)
+    if (dateStr.includes('T')) return dateStr.split('T')[0]
+    if (dateStr.includes(' ')) return dateStr.split(' ')[0]
+    return dateStr.substring(0, 10)
+  }
+
+  const extractExpiryDate = () => {
+    // Prefer selected choice-level date to avoid mismatch with grouped event metadata.
+    const choiceDate = choice?.date_threshold || choice?.settlement_date
+    const eventDate = event?.settlement_date
+    const normalized = getIsoDateOnly(choiceDate) || getIsoDateOnly(eventDate)
+    if (!normalized) return new Date().toISOString().split('T')[0]
+    return normalized.length > 10 ? normalized.substring(0, 10) : normalized
+  }
+
+  const calculateRiskMetrics = (premiumRaw, maxPayoutRaw, displayedStakeRaw) => {
+    const premium = Number(premiumRaw)
+    const maxPayout = Number(maxPayoutRaw)
+    const displayedStake = Number(displayedStakeRaw)
+    const hasPremium = Number.isFinite(premium) && premium > 0
+    const hasPayout = Number.isFinite(maxPayout) && maxPayout >= 0
+    const hasStake = Number.isFinite(displayedStake) && displayedStake > 0
+
+    const netValueUsd = hasPremium && hasPayout ? (maxPayout - premium) : null
+    const payoutRatio = hasPremium && hasPayout ? (maxPayout / premium) : null
+    const maxCoveragePct = hasStake && hasPayout ? ((maxPayout / displayedStake) * 100) : null
+
+    return { netValueUsd, payoutRatio, maxCoveragePct }
+  }
+
   // Clean Build Strategy Flow: No preview fetch on modal open
   // Tiers are only fetched when user clicks "Build Strategy" button
   // This ensures tiers are calculated with the correct user-entered amount
@@ -287,34 +288,7 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
         }
       }
       
-      // Extract expiry_date from event - ensure it's just YYYY-MM-DD format
-      let expiryDate = new Date().toISOString().split('T')[0] // Default to today
-      if (event?.settlement_date) {
-        // Extract just the date part if it's a datetime string
-        const dateStr = String(event.settlement_date)
-        // Handle various formats: "2025-12-31T23:59:59Z", "2025-12-31 23:59:59", "2025-12-31"
-        if (dateStr.includes('T')) {
-          expiryDate = dateStr.split('T')[0]
-        } else if (dateStr.includes(' ')) {
-          expiryDate = dateStr.split(' ')[0]
-        } else {
-          expiryDate = dateStr.substring(0, 10) // Take first 10 chars (YYYY-MM-DD)
-        }
-      } else if (choice?.settlement_date) {
-        const dateStr = String(choice.settlement_date)
-        if (dateStr.includes('T')) {
-          expiryDate = dateStr.split('T')[0]
-        } else if (dateStr.includes(' ')) {
-          expiryDate = dateStr.split(' ')[0]
-        } else {
-          expiryDate = dateStr.substring(0, 10)
-        }
-      }
-      
-      // Ensure format is YYYY-MM-DD (exactly 10 characters)
-      if (expiryDate.length > 10) {
-        expiryDate = expiryDate.substring(0, 10)
-      }
+      const expiryDate = extractExpiryDate()
       
       // Fetch both preview counts and actual options for both positions in parallel using V3 endpoint
       const paramsYes = new URLSearchParams({
@@ -334,6 +308,10 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
         yes_stake_usd: '0',
         no_stake_usd: noStake.toString()
       })
+      if (choiceTicker) {
+        paramsYes.set('choice_ticker', choiceTicker)
+        paramsNo.set('choice_ticker', choiceTicker)
+      }
       
       console.log('🔵 FETCHING PREVIEW COUNTS - Params:', {
         thresholdPrice,
@@ -380,36 +358,46 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
       // Process and cache actual options for both positions (V3 format)
       const processOptions = (data, direction) => {
         if (data?.status === 'available' && data?.tiers && Array.isArray(data.tiers)) {
-          return data.tiers.map(tier => ({
-            tier: tier.tier_name || tier.tier || 'standard',
-            premium_usd: tier.premium_usd,
-            max_payout_usd: tier.max_payout_usd,
-            description: tier.description || `Protection tier: ${tier.tier_name || tier.tier}`,
-            protection_pct: null,
-            estimated_notional: null,
-            strikes: tier.strike_range ? (() => {
-            // Parse strike range: "BTC $95,000 – $94,000" or "$95,000 – $94,000"
-            try {
-              // Remove "BTC " prefix if present, then split by dash (en dash, em dash, or hyphen)
-              const cleaned = tier.strike_range.replace(/^BTC\s+/i, '').trim()
-              const parts = cleaned.split(/[–—-]/).map(s => s.trim())
-              const strikes = parts.map(s => {
-                // Extract number: remove $ and commas, then parse
-                const numStr = s.replace(/[$,]/g, '').trim()
-                const num = parseFloat(numStr)
-                return isNaN(num) ? null : num
-              }).filter(n => n !== null)
-              // Fallback to strikes array if parsing fails
-              return strikes.length >= 2 ? strikes : (tier.strikes || [])
-            } catch {
-              // Fallback to strikes array from backend
-              return tier.strikes || []
+          return data.tiers.map(tier => {
+            const metrics = calculateRiskMetrics(
+              tier.premium_usd,
+              tier.max_payout_usd,
+              data.displayed_stake_usd
+            )
+            return {
+              tier: tier.tier_name || tier.tier || 'standard',
+              premium_usd: tier.premium_usd,
+              max_payout_usd: tier.max_payout_usd,
+              net_value_usd: metrics.netValueUsd,
+              payout_ratio: metrics.payoutRatio,
+              max_coverage_pct: metrics.maxCoveragePct,
+              description: tier.description || `Protection tier: ${tier.tier_name || tier.tier}`,
+              protection_pct: null,
+              estimated_notional: null,
+              strikes: tier.strike_range ? (() => {
+                // Parse strike range: "BTC $95,000 – $94,000" or "$95,000 – $94,000"
+                try {
+                  // Remove "BTC " prefix if present, then split by dash (en dash, em dash, or hyphen)
+                  const cleaned = tier.strike_range.replace(/^BTC\s+/i, '').trim()
+                  const parts = cleaned.split(/[–—-]/).map(s => s.trim())
+                  const strikes = parts.map(s => {
+                    // Extract number: remove $ and commas, then parse
+                    const numStr = s.replace(/[$,]/g, '').trim()
+                    const num = parseFloat(numStr)
+                    return isNaN(num) ? null : num
+                  }).filter(n => n !== null)
+                  // Fallback to strikes array if parsing fails
+                  return strikes.length >= 2 ? strikes : (tier.strikes || [])
+                } catch {
+                  // Fallback to strikes array from backend
+                  return tier.strikes || []
+                }
+              })() : (tier.strikes || []),
+              actual_stake_usd: data.actual_stake_usd,
+              displayed_stake_usd: data.displayed_stake_usd,
+              stake_multiplier: data.stake_multiplier || 1.0
             }
-          })() : (tier.strikes || []),
-            actual_stake_usd: data.actual_stake_usd,
-            displayed_stake_usd: data.displayed_stake_usd,
-            stake_multiplier: data.stake_multiplier || 1.0
-          }))
+          })
         }
         return [] // Return empty array if unavailable (not null, so we know we fetched)
       }
@@ -507,34 +495,7 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
         }
       }
       
-      // Extract expiry_date from event - ensure it's just YYYY-MM-DD format
-      let expiryDate = new Date().toISOString().split('T')[0] // Default to today
-      if (event?.settlement_date) {
-        // Extract just the date part if it's a datetime string
-        const dateStr = String(event.settlement_date)
-        // Handle various formats: "2025-12-31T23:59:59Z", "2025-12-31 23:59:59", "2025-12-31"
-        if (dateStr.includes('T')) {
-          expiryDate = dateStr.split('T')[0]
-        } else if (dateStr.includes(' ')) {
-          expiryDate = dateStr.split(' ')[0]
-        } else {
-          expiryDate = dateStr.substring(0, 10) // Take first 10 chars (YYYY-MM-DD)
-        }
-      } else if (choice?.settlement_date) {
-        const dateStr = String(choice.settlement_date)
-        if (dateStr.includes('T')) {
-          expiryDate = dateStr.split('T')[0]
-        } else if (dateStr.includes(' ')) {
-          expiryDate = dateStr.split(' ')[0]
-        } else {
-          expiryDate = dateStr.substring(0, 10)
-        }
-      }
-      
-      // Ensure format is YYYY-MM-DD (exactly 10 characters)
-      if (expiryDate.length > 10) {
-        expiryDate = expiryDate.substring(0, 10)
-      }
+      const expiryDate = extractExpiryDate()
       
       // Use V3 /kalshi/protection-tiers endpoint
       const params = new URLSearchParams({
@@ -545,6 +506,9 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
         yes_stake_usd: yesStake.toString(),
         no_stake_usd: noStake.toString()
       })
+      if (choiceTicker) {
+        params.set('choice_ticker', choiceTicker)
+      }
       
       const url = `${API_BASE}/kalshi/protection-tiers?${params.toString()}`
       console.log('🔵 FETCHING V3 PROTECTION TIERS - Full URL:', url)
@@ -600,38 +564,48 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
         setStrategyBuilt(true)
       } else if (data.status === 'available' && data.tiers && Array.isArray(data.tiers)) {
         // Convert V3 tiers to options format for compatibility
-        const options = data.tiers.map(tier => ({
-          tier: tier.tier_name || tier.tier || 'standard',
-          premium_usd: tier.premium_usd,
-          max_payout_usd: tier.max_payout_usd,
-          description: tier.description || `Protection tier: ${tier.tier_name || tier.tier}`,
-          protection_pct: null,
-          estimated_notional: null,
-          strikes: tier.strike_range ? (() => {
-            // Parse strike range: "BTC $82,000 – $92,000" or "$82,000 – $92,000"
-            try {
-              // Remove "BTC " prefix if present, then split by dash (en dash, em dash, or hyphen)
-              const cleaned = tier.strike_range.replace(/^BTC\s+/i, '').trim()
-              const parts = cleaned.split(/[–—-]/).map(s => s.trim())
-              const strikes = parts.map(s => {
-                // Extract number: remove $ and commas, then parse
-                const numStr = s.replace(/[$,]/g, '').trim()
-                const num = parseFloat(numStr)
-                return isNaN(num) ? null : num
-              }).filter(n => n !== null)
-              // Sort strikes low→high for consistent display
-              const sortedStrikes = strikes.sort((a, b) => a - b)
-              // Fallback to strikes array if parsing fails
-              return sortedStrikes.length >= 2 ? sortedStrikes : (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b))
-            } catch {
-              // Fallback to strikes array from backend, sorted low→high
-              return (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b))
-            }
-          })() : (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b)),
-          actual_stake_usd: data.actual_stake_usd,
-          displayed_stake_usd: data.displayed_stake_usd,
-          stake_multiplier: data.stake_multiplier || 1.0
-        }))
+        const options = data.tiers.map(tier => {
+          const metrics = calculateRiskMetrics(
+            tier.premium_usd,
+            tier.max_payout_usd,
+            data.displayed_stake_usd
+          )
+          return {
+            tier: tier.tier_name || tier.tier || 'standard',
+            premium_usd: tier.premium_usd,
+            max_payout_usd: tier.max_payout_usd,
+            net_value_usd: metrics.netValueUsd,
+            payout_ratio: metrics.payoutRatio,
+            max_coverage_pct: metrics.maxCoveragePct,
+            description: tier.description || `Protection tier: ${tier.tier_name || tier.tier}`,
+            protection_pct: null,
+            estimated_notional: null,
+            strikes: tier.strike_range ? (() => {
+              // Parse strike range: "BTC $82,000 – $92,000" or "$82,000 – $92,000"
+              try {
+                // Remove "BTC " prefix if present, then split by dash (en dash, em dash, or hyphen)
+                const cleaned = tier.strike_range.replace(/^BTC\s+/i, '').trim()
+                const parts = cleaned.split(/[–—-]/).map(s => s.trim())
+                const strikes = parts.map(s => {
+                  // Extract number: remove $ and commas, then parse
+                  const numStr = s.replace(/[$,]/g, '').trim()
+                  const num = parseFloat(numStr)
+                  return isNaN(num) ? null : num
+                }).filter(n => n !== null)
+                // Sort strikes low→high for consistent display
+                const sortedStrikes = strikes.sort((a, b) => a - b)
+                // Fallback to strikes array if parsing fails
+                return sortedStrikes.length >= 2 ? sortedStrikes : (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b))
+              } catch {
+                // Fallback to strikes array from backend, sorted low→high
+                return (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b))
+              }
+            })() : (tier.strikes || []).sort((a, b) => parseFloat(a) - parseFloat(b)),
+            actual_stake_usd: data.actual_stake_usd,
+            displayed_stake_usd: data.displayed_stake_usd,
+            stake_multiplier: data.stake_multiplier || 1.0
+          }
+        })
         
         // Deduplicate protection ranges: if Standard and Max have same strike range, only show Max
         // Tier priority: max > standard > light
@@ -733,6 +707,9 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
       tier: selectedOption.tier,
       premium: selectedOption.premium_usd,
       maxPayout: selectedOption.max_payout_usd,
+      netValue: selectedOption.net_value_usd,
+      payoutRatio: selectedOption.payout_ratio,
+      maxCoveragePct: selectedOption.max_coverage_pct,
       strikes: selectedOption.strikes,
       description: selectedOption.description,
       executedAt: new Date().toISOString()
@@ -839,6 +816,24 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
                   {formatCurrency(tradeDetails.maxPayout)}
                 </div>
               </div>
+            </div>
+            <div style={{
+              display: 'flex',
+              gap: '1rem',
+              flexWrap: 'wrap',
+              marginBottom: '0.75rem'
+            }}>
+              <div style={{ fontSize: '0.8125rem', color: '#0f766e', fontWeight: 600 }}>
+                Net max value: {tradeDetails.netValue !== null && tradeDetails.netValue !== undefined ? formatCurrency(tradeDetails.netValue) : '--'}
+              </div>
+              <div style={{ fontSize: '0.8125rem', color: '#6b7280' }}>
+                Return multiple: {tradeDetails.payoutRatio !== null && tradeDetails.payoutRatio !== undefined ? `${Number(tradeDetails.payoutRatio).toFixed(2)}x` : '--'}
+              </div>
+              {tradeDetails.maxCoveragePct !== null && tradeDetails.maxCoveragePct !== undefined && (
+                <div style={{ fontSize: '0.8125rem', color: '#6b7280' }}>
+                  Coverage vs stake: {Number(tradeDetails.maxCoveragePct).toFixed(1)}%
+                </div>
+              )}
             </div>
             
             {tradeDetails.strikes && tradeDetails.strikes.length >= 2 && (
@@ -1167,7 +1162,7 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
                     }}
                   >
                     <div style={{ fontSize: '1rem', fontWeight: 700 }}>
-                      Yes {yesPriceCents}¢
+                      Yes {yesPriceCents !== null ? `${yesPriceCents}¢` : '--'}
                     </div>
                   </button>
                   <button
@@ -1202,7 +1197,7 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
                     }}
                   >
                     <div style={{ fontSize: '1rem', fontWeight: 700 }}>
-                      No {noPriceCents}¢
+                      No {noPriceCents !== null ? `${noPriceCents}¢` : '--'}
                     </div>
                   </button>
                 </div>
@@ -1487,6 +1482,30 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
                         </div>
                         <div style={{
                           fontSize: '0.75rem',
+                          color: '#0f766e',
+                          fontWeight: 600,
+                          marginBottom: '0.2rem'
+                        }}>
+                          Net max value: {option.net_value_usd !== null ? formatCurrency(option.net_value_usd) : '--'}
+                        </div>
+                        <div style={{
+                          fontSize: '0.75rem',
+                          color: '#6b7280',
+                          marginBottom: '0.2rem'
+                        }}>
+                          Max return multiple: {option.payout_ratio !== null ? `${option.payout_ratio.toFixed(2)}x` : '--'}
+                        </div>
+                        {option.max_coverage_pct !== null && (
+                          <div style={{
+                            fontSize: '0.75rem',
+                            color: '#6b7280',
+                            marginBottom: '0.2rem'
+                          }}>
+                            Max coverage vs stake: {option.max_coverage_pct.toFixed(1)}%
+                          </div>
+                        )}
+                        <div style={{
+                          fontSize: '0.75rem',
                           color: '#9ca3af',
                           marginTop: '0.375rem',
                           fontWeight: 500
@@ -1611,6 +1630,30 @@ export default function HedgeModal({ event, choice, onClose, onHedgeComplete, pr
                       }}>
                         {formatCurrency(selectedOption.max_payout_usd)}
                       </div>
+                      <div style={{
+                        fontSize: '0.75rem',
+                        color: '#0f766e',
+                        marginTop: '0.25rem',
+                        fontWeight: 600
+                      }}>
+                        Net max value: {selectedOption.net_value_usd !== null ? formatCurrency(selectedOption.net_value_usd) : '--'}
+                      </div>
+                      <div style={{
+                        fontSize: '0.75rem',
+                        color: '#6b7280',
+                        marginTop: '0.15rem'
+                      }}>
+                        Return multiple: {selectedOption.payout_ratio !== null ? `${selectedOption.payout_ratio.toFixed(2)}x` : '--'}
+                      </div>
+                      {selectedOption.max_coverage_pct !== null && (
+                        <div style={{
+                          fontSize: '0.75rem',
+                          color: '#6b7280',
+                          marginTop: '0.15rem'
+                        }}>
+                          Coverage vs stake: {selectedOption.max_coverage_pct.toFixed(1)}%
+                        </div>
+                      )}
                     </div>
                     {selectedOption.strikes && selectedOption.strikes.length >= 2 && (
                       <div style={{ textAlign: 'right' }}>

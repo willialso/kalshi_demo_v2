@@ -41,16 +41,36 @@ export default function EventsGrid({ activeTab = 'BTC', refreshKey = 0, onLoadin
             setLoading(false)
             return
           }
+
+          const parseProbability = (rawProbability, rawPercentage) => {
+            if (rawProbability !== null && rawProbability !== undefined && rawProbability !== '') {
+              const value = Number(rawProbability)
+              if (!Number.isNaN(value)) return value
+            }
+            if (typeof rawPercentage === 'string' && rawPercentage.trim()) {
+              const value = Number(rawPercentage.replace('%', '').trim())
+              if (!Number.isNaN(value)) return value
+            }
+            return null
+          }
+
+          const filteredEvents = (data.events || []).filter((eventItem) => {
+            const title = String(eventItem?.title || '').toLowerCase()
+            // Product decision: remove "when will hit" events from demo surface.
+            if (eventItem?.is_when_event) return false
+            if (title.includes('when will') && title.includes('hit')) return false
+            return true
+          })
           
           // Transform API response to event format
-          const markets = data.events.map(e => ({
+          const markets = filteredEvents.map(e => ({
             id: e.market_id || e.event_ticker,
             event_ticker: e.event_ticker,
             market_id: e.market_id,
             title: e.title,
             icon: '₿',
-            yes_probability: e.yes_probability || parseFloat(e.yes_percentage?.replace('%', '') || '50'),
-            no_probability: e.no_probability || parseFloat(e.no_percentage?.replace('%', '') || '50'),
+            yes_probability: parseProbability(e.yes_probability, e.yes_percentage),
+            no_probability: parseProbability(e.no_probability, e.no_percentage),
             yes_percentage: e.yes_percentage,
             no_percentage: e.no_percentage,
             volume_24h_usd: e.volume_24h_usd,
@@ -61,11 +81,13 @@ export default function EventsGrid({ activeTab = 'BTC', refreshKey = 0, onLoadin
             // Convert choices to contracts (include event_ticker for each choice)
             choices: (e.choices || []).map(choice => ({
               ...choice,
+              yes_probability: parseProbability(choice.yes_probability, choice.yes_percentage),
+              no_probability: parseProbability(choice.no_probability, choice.no_percentage),
               event_ticker: e.event_ticker,
               market_id: e.market_id
             })),
             is_how_event: e.is_how_event || false,
-            is_when_event: e.is_when_event || false
+            is_when_event: false
           }))
           setEvents(markets)
         }

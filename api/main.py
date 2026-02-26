@@ -92,6 +92,12 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Lightweight cache for top-volume BTC events to reduce upstream latency/load.
+app.state.btc_top_volume_cache = {
+    "timestamp": None,
+    "events": []
+}
+
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
@@ -182,906 +188,496 @@ async def get_btc_top_volume_events(limit: int = 10):
     """
     from datetime import datetime, timedelta, timezone
     from collections import defaultdict
-    
+    import asyncio
+    import re
+
+    cache_ttl_seconds = 20
+    now = datetime.now(timezone.utc)
+    cache = getattr(app.state, "btc_top_volume_cache", None)
+    if cache and cache.get("timestamp") and cache.get("events"):
+        age_seconds = (now - cache["timestamp"]).total_seconds()
+        if age_seconds < cache_ttl_seconds:
+            cached_events = cache["events"][:limit]
+            return {
+                "status": "success",
+                "count": len(cached_events),
+                "events": cached_events
+            }
+
     # Helper function to get sample events (fallback)
     def get_sample_events():
-            return [
-                {
-                    "event_ticker": "KXBTC2025100",
-                    "market_id": "KXBTC2025100",
-                    "title": "Will Bitcoin be above $100,000 by Dec 31, 2025?",
-                    "series_ticker": "KXBTC2025100",
-                    "category": "Crypto",
-                    "yes_probability": 65.0,
-                    "no_probability": 35.0,
-                    "yes_percentage": "65.0%",
-                    "no_percentage": "35.0%",
-                    "volume_24h_usd": "$1,250,000",
-                    "volume_millions": "$1.3M",
-                    "settlement_date": "2025-12-31T23:59:59Z",
-                    "days_until_settlement": None,
-                    "threshold_price": 100000.0,
-                    "choices": [],
-                    "is_how_event": False,
-                    "is_when_event": False
-                },
-                {
-                    "event_ticker": "KXBTCMAXY",
-                    "market_id": "KXBTCMAXY-25-DEC31-120000",
-                    "title": "How high will Bitcoin get this year?",
-                    "series_ticker": "KXBTCMAXY",
-                    "category": "Crypto",
-                    "yes_probability": 35.0,
-                    "no_probability": 65.0,
-                    "yes_percentage": "35.0%",
-                    "no_percentage": "65.0%",
-                    "volume_24h_usd": "$950,000",
-                    "volume_millions": "$950.0K",
-                    "settlement_date": "2025-12-31T23:59:59Z",
-                    "days_until_settlement": None,
-                    "threshold_price": 120000.0,
-                    "choices": [
-                        {
-                            "label": "$120,000 or above",
-                            "market_ticker": "KXBTCMAXY-25-DEC31-120000",
-                            "event_ticker": "KXBTCMAXY",
-                            "price_threshold": 120000.0,
-                            "yes_percentage": "35.0%",
-                            "no_percentage": "65.0%",
-                            "yes_probability": 35.0,
-                            "no_probability": 65.0,
-                            "volume": 950000
-                        },
-                        {
-                            "label": "$110,000 or above",
-                            "market_ticker": "KXBTCMAXY-25-DEC31-110000",
-                            "event_ticker": "KXBTCMAXY",
-                            "price_threshold": 110000.0,
-                            "yes_percentage": "55.0%",
-                            "no_percentage": "45.0%",
-                            "yes_probability": 55.0,
-                            "no_probability": 45.0,
-                            "volume": 800000
-                        }
-                    ],
-                    "is_how_event": True,
-                    "is_when_event": False
-                },
-                {
-                    "event_ticker": "KXBTCMINY",
-                    "market_id": "KXBTCMINY-25-DEC31-90000",
-                    "title": "How low will Bitcoin get this year?",
-                    "series_ticker": "KXBTCMINY",
-                    "category": "Crypto",
-                    "yes_probability": 40.0,
-                    "no_probability": 60.0,
-                    "yes_percentage": "40.0%",
-                    "no_percentage": "60.0%",
-                    "volume_24h_usd": "$750,000",
-                    "volume_millions": "$750.0K",
-                    "settlement_date": "2025-12-31T23:59:59Z",
-                    "days_until_settlement": None,
-                    "threshold_price": 90000.0,
-                    "choices": [
-                        {
-                            "label": "Below $90,000",
-                            "market_ticker": "KXBTCMINY-25-DEC31-90000",
-                            "event_ticker": "KXBTCMINY",
-                            "price_threshold": 90000.0,
-                            "yes_percentage": "40.0%",
-                            "no_percentage": "60.0%",
-                            "yes_probability": 40.0,
-                            "no_probability": 60.0,
-                            "volume": 750000
-                        },
-                        {
-                            "label": "Below $85,000",
-                            "market_ticker": "KXBTCMINY-25-DEC31-85000",
-                            "event_ticker": "KXBTCMINY",
-                            "price_threshold": 85000.0,
-                            "yes_percentage": "30.0%",
-                            "no_percentage": "70.0%",
-                            "yes_probability": 30.0,
-                            "no_probability": 70.0,
-                            "volume": 600000
-                        }
-                    ],
-                    "is_how_event": True,
-                    "is_when_event": False
-                },
-                {
-                    "event_ticker": "KXBTCMAX150",
-                    "market_id": "KXBTCMAX150-25-DEC31",
-                    "title": "When will Bitcoin hit $150,000?",
-                    "series_ticker": "KXBTCMAX150",
-                    "category": "Crypto",
-                    "yes_probability": 45.0,
-                    "no_probability": 55.0,
-                    "yes_percentage": "45.0%",
-                    "no_percentage": "55.0%",
-                    "volume_24h_usd": "$600,000",
-                    "volume_millions": "$600.0K",
-                    "settlement_date": "2025-12-31T23:59:59Z",
-                    "days_until_settlement": None,
-                    "threshold_price": 150000.0,
-                    "choices": [
-                        {
-                            "label": "By Dec 31, 2025",
-                            "market_ticker": "KXBTCMAX150-25-DEC31",
-                            "event_ticker": "KXBTCMAX150",
-                            "price_threshold": 150000.0,
-                            "yes_percentage": "45.0%",
-                            "no_percentage": "55.0%",
-                            "yes_probability": 45.0,
-                            "no_probability": 55.0,
-                            "volume": 600000,
-                            "settlement_date": "2025-12-31T23:59:59Z"
-                        },
-                        {
-                            "label": "By Jan 15, 2026",
-                            "market_ticker": "KXBTCMAX150-26-JAN15",
-                            "event_ticker": "KXBTCMAX150",
-                            "price_threshold": 150000.0,
-                            "yes_percentage": "50.0%",
-                            "no_percentage": "50.0%",
-                            "yes_probability": 50.0,
-                            "no_probability": 50.0,
-                            "volume": 450000,
-                            "settlement_date": "2026-01-15T23:59:59Z"
-                        }
-                    ],
-                    "is_how_event": False,
-                    "is_when_event": True
-                }
-            ]
-    
+        return [
+            {
+                "event_ticker": "KXBTC2025100",
+                "market_id": "KXBTC2025100",
+                "title": "Will Bitcoin be above $100,000 by Dec 31, 2025?",
+                "series_ticker": "KXBTC2025100",
+                "category": "Crypto",
+                "yes_probability": 65.0,
+                "no_probability": 35.0,
+                "yes_percentage": "65.0%",
+                "no_percentage": "35.0%",
+                "volume_24h_usd": "$1,250,000",
+                "volume_millions": "$1.3M",
+                "settlement_date": "2025-12-31T23:59:59Z",
+                "days_until_settlement": None,
+                "threshold_price": 100000.0,
+                "choices": [],
+                "is_how_event": False,
+                "is_when_event": False
+            },
+            {
+                "event_ticker": "KXBTCMAXY",
+                "market_id": "KXBTCMAXY-25-DEC31-120000",
+                "title": "How high will Bitcoin get this year?",
+                "series_ticker": "KXBTCMAXY",
+                "category": "Crypto",
+                "yes_probability": 35.0,
+                "no_probability": 65.0,
+                "yes_percentage": "35.0%",
+                "no_percentage": "65.0%",
+                "volume_24h_usd": "$950,000",
+                "volume_millions": "$950.0K",
+                "settlement_date": "2025-12-31T23:59:59Z",
+                "days_until_settlement": None,
+                "threshold_price": 120000.0,
+                "choices": [
+                    {
+                        "label": "$120,000 or above",
+                        "market_ticker": "KXBTCMAXY-25-DEC31-120000",
+                        "event_ticker": "KXBTCMAXY",
+                        "price_threshold": 120000.0,
+                        "yes_percentage": "35.0%",
+                        "no_percentage": "65.0%",
+                        "yes_probability": 35.0,
+                        "no_probability": 65.0,
+                        "volume": 950000
+                    },
+                    {
+                        "label": "$110,000 or above",
+                        "market_ticker": "KXBTCMAXY-25-DEC31-110000",
+                        "event_ticker": "KXBTCMAXY",
+                        "price_threshold": 110000.0,
+                        "yes_percentage": "55.0%",
+                        "no_percentage": "45.0%",
+                        "yes_probability": 55.0,
+                        "no_probability": 45.0,
+                        "volume": 800000
+                    }
+                ],
+                "is_how_event": True,
+                "is_when_event": False
+            },
+            {
+                "event_ticker": "KXBTCMINY",
+                "market_id": "KXBTCMINY-25-DEC31-90000",
+                "title": "How low will Bitcoin get this year?",
+                "series_ticker": "KXBTCMINY",
+                "category": "Crypto",
+                "yes_probability": 40.0,
+                "no_probability": 60.0,
+                "yes_percentage": "40.0%",
+                "no_percentage": "60.0%",
+                "volume_24h_usd": "$750,000",
+                "volume_millions": "$750.0K",
+                "settlement_date": "2025-12-31T23:59:59Z",
+                "days_until_settlement": None,
+                "threshold_price": 90000.0,
+                "choices": [
+                    {
+                        "label": "Below $90,000",
+                        "market_ticker": "KXBTCMINY-25-DEC31-90000",
+                        "event_ticker": "KXBTCMINY",
+                        "price_threshold": 90000.0,
+                        "yes_percentage": "40.0%",
+                        "no_percentage": "60.0%",
+                        "yes_probability": 40.0,
+                        "no_probability": 60.0,
+                        "volume": 750000
+                    },
+                    {
+                        "label": "Below $85,000",
+                        "market_ticker": "KXBTCMINY-25-DEC31-85000",
+                        "event_ticker": "KXBTCMINY",
+                        "price_threshold": 85000.0,
+                        "yes_percentage": "30.0%",
+                        "no_percentage": "70.0%",
+                        "yes_probability": 30.0,
+                        "no_probability": 70.0,
+                        "volume": 600000
+                    }
+                ],
+                "is_how_event": True,
+                "is_when_event": False
+            }
+        ]
+
     try:
         # Get Kalshi connector
         registry = get_exchange_registry()
-        
-        # Initialize Kalshi connector if not already initialized
         kalshi = registry.connectors.get('kalshi')
         if not kalshi:
             logger.info("Initializing Kalshi connector...")
             try:
                 kalshi = await registry.initialize_exchange('kalshi')
                 logger.info("Kalshi connector initialized successfully")
-                
-                # Ensure connector is connected
-                if not kalshi.is_connected():
-                    logger.info("Connecting to Kalshi...")
-                    connected = await kalshi.connect()
-                    if not connected:
-                        logger.error("Failed to connect to Kalshi")
-                        kalshi = None
-                    else:
-                        logger.info("Connected to Kalshi successfully")
             except Exception as e:
                 logger.error(f"Failed to initialize Kalshi connector: {e}", exc_info=True)
                 kalshi = None
-        
+
         if not kalshi:
-            # Fallback to sample data if Kalshi connector unavailable
-            logger.error("Kalshi connector not available, using sample data")
-            sample_events = get_sample_events()
+            sample_events = get_sample_events()[:limit]
+            app.state.btc_top_volume_cache = {
+                "timestamp": now,
+                "events": sample_events
+            }
             return {
                 "status": "success",
-                "count": len(sample_events[:limit]),
-                "events": sample_events[:limit]
+                "count": len(sample_events),
+                "events": sample_events
             }
-        
-        # Verify connector is connected
+
         if not kalshi.is_connected():
-            logger.warning("Kalshi connector not connected, attempting to connect...")
             try:
                 await kalshi.connect()
             except Exception as e:
                 logger.error(f"Failed to connect to Kalshi: {e}", exc_info=True)
-                sample_events = get_sample_events()
+                sample_events = get_sample_events()[:limit]
+                app.state.btc_top_volume_cache = {
+                    "timestamp": now,
+                    "events": sample_events
+                }
                 return {
                     "status": "success",
-                    "count": len(sample_events[:limit]),
-                    "events": sample_events[:limit]
+                    "count": len(sample_events),
+                    "events": sample_events
                 }
-        
-        # Fetch BTC events from Kalshi
-        logger.info("Fetching BTC events from Kalshi API...")
-        try:
-            # Fetch multiple series tickers to get diverse event types
-            # Known series tickers for different BTC event types:
-            # - KXBTC2025100: "Will Bitcoin be above $100,000"
-            # - KXBTCMAXY: "How high will Bitcoin get this year"
-            # - KXBTCMINY: "How low will Bitcoin get this year"
-            # - KXBTCMAX150: "When will Bitcoin hit $150,000"
-            # - KXBTC: "Bitcoin price range" (less interesting, but we'll filter these out)
-            
-            all_markets = []
-            series_tickers_to_fetch = ['KXBTC2025100', 'KXBTCMAXY', 'KXBTCMINY', 'KXBTCMAX150', 'KXBTC']
-            
-            for series_ticker in series_tickers_to_fetch:
-                try:
-                    markets = await kalshi.fetch_markets(
-                        category=None,
-                        ticker_prefix=series_ticker,
-                        limit=100,
-                        max_pages=2  # Fetch 2 pages per series
+
+        # Fetch target BTC series in parallel for lower latency.
+        series_tickers_to_fetch = ['KXBTC2025100', 'KXBTCMAXY', 'KXBTCMINY', 'KXBTC']
+
+        async def fetch_series(series_ticker: str):
+            try:
+                markets = await kalshi.fetch_markets(
+                    category=None,
+                    ticker_prefix=series_ticker,
+                    limit=100,
+                    max_pages=1
+                )
+                if markets:
+                    logger.info(
+                        "Fetched markets for series",
+                        series_ticker=series_ticker,
+                        count=len(markets)
                     )
-                    if markets:
-                        all_markets.extend(markets)
-                        logger.info(f"Fetched {len(markets)} markets for series {series_ticker}")
-                except Exception as e:
-                    logger.warning(f"Failed to fetch markets for series {series_ticker}: {e}")
-            
-            raw_markets = all_markets
-            
-            # Filter out "price range" markets - prioritize other event types
-            if raw_markets:
-                # First, separate price range from other markets
-                price_range_markets = [m for m in raw_markets if 'price range' in (m.get('title', '') or '').lower()]
-                other_markets = [m for m in raw_markets if 'price range' not in (m.get('title', '') or '').lower()]
-                
-                logger.info(f"Found {len(other_markets)} non-price-range markets and {len(price_range_markets)} price range markets")
-                
-                # Use other markets if available, otherwise fall back to price range
-                if other_markets:
-                    raw_markets = other_markets
-                    logger.info(f"Using {len(raw_markets)} non-price-range markets")
-                else:
-                    raw_markets = price_range_markets
-                    logger.info(f"Only price range markets available, using {len(raw_markets)} markets")
-            
-            logger.info(f"Successfully fetched {len(raw_markets) if raw_markets else 0} markets from Kalshi")
-            
-            # Log sample market data for debugging
-            if raw_markets and len(raw_markets) > 0:
-                sample = raw_markets[0]
-                logger.info(f"Sample market from Kalshi: ticker={sample.get('ticker')}, title={sample.get('title', 'N/A')[:50]}, category={sample.get('category', 'N/A')}")
-        except Exception as e:
-            logger.error(f"Failed to fetch markets from Kalshi: {e}", exc_info=True)
-            sample_events = get_sample_events()
-            return {
-                "status": "success",
-                "count": len(sample_events[:limit]),
-                "events": sample_events[:limit]
-            }
-        
+                return markets or []
+            except Exception as e:
+                logger.warning(f"Failed to fetch markets for series {series_ticker}: {e}")
+                return []
+
+        series_results = await asyncio.gather(*[fetch_series(s) for s in series_tickers_to_fetch])
+        raw_markets = [market for markets in series_results for market in markets]
+
         if not raw_markets:
-            logger.warning("No markets returned from Kalshi, using sample data")
-            sample_events = get_sample_events()
+            sample_events = get_sample_events()[:limit]
+            app.state.btc_top_volume_cache = {
+                "timestamp": now,
+                "events": sample_events
+            }
             return {
                 "status": "success",
-                "count": len(sample_events[:limit]),
-                "events": sample_events[:limit]
+                "count": len(sample_events),
+                "events": sample_events
             }
-        
-        # Helper function to extract volume from market data
+
+        # Filter out "price range" markets only when other event types are present.
+        price_range_markets = [m for m in raw_markets if 'price range' in (m.get('title', '') or '').lower()]
+        has_diverse_markets = len(price_range_markets) < len(raw_markets)
+
         def get_volume(market):
-            """Extract volume from market data, handling different field names."""
-            # Try multiple field names - Kalshi API might use different names
-            # Check liquidity_dollars first (common Kalshi field)
-            volume = (market.get('liquidity_dollars') or
-                     market.get('liquidity') or
-                     market.get('volume') or 
-                     market.get('volume_24h') or 
-                     market.get('volume_24h_usd') or 
-                     market.get('total_volume') or
-                     market.get('volume_usd') or
-                     0)
-            
+            volume = (
+                market.get('liquidity_dollars') or
+                market.get('liquidity') or
+                market.get('volume') or
+                market.get('volume_24h') or
+                market.get('volume_24h_usd') or
+                market.get('total_volume') or
+                market.get('volume_usd') or
+                0
+            )
             if isinstance(volume, str):
-                # Remove $ and commas, then parse
                 volume = float(volume.replace('$', '').replace(',', '')) if volume else 0
             elif volume is None:
                 volume = 0
-            
-            return float(volume) if volume else 0
-        
-        # Helper function to extract yes/no prices and convert to percentages
+            return float(volume) if volume else 0.0
+
+        def to_probability(raw_value):
+            if raw_value is None:
+                return None
+            try:
+                val = float(raw_value)
+            except (TypeError, ValueError):
+                return None
+
+            if val > 1:
+                val = val / 100.0
+
+            if val < 0 or val > 1:
+                return None
+            return val
+
+        def mid_or_single(a, b):
+            if a is not None and b is not None:
+                return (a + b) / 2.0
+            return a if a is not None else b
+
         def get_prices(market):
-            """Extract yes/no prices and convert to percentages."""
-            # Kalshi API fields: 
-            # - last_price (YES in cents 0-100), last_price_dollars (YES in dollars 0-1)
-            # - no_ask/no_bid (NO in cents 0-100), no_ask_dollars/no_bid_dollars (NO in dollars 0-1)
-            # - yes_ask/yes_bid (YES in cents 0-100)
-            
-            # Try last_price first (most recent trade)
-            yes_price_raw = market.get('last_price')
-            if yes_price_raw is None or float(yes_price_raw) == 0:
-                # If last_price is 0 or missing, try last_price_dollars
-                yes_price_dollars = market.get('last_price_dollars')
-                if yes_price_dollars and float(yes_price_dollars) > 0:
-                    # Convert dollars to cents: $0.65 = 65 cents
-                    yes_price_raw = float(yes_price_dollars) * 100
-                else:
-                    # Try yes_ask/yes_bid as fallback
-                    yes_ask = market.get('yes_ask')
-                    yes_bid = market.get('yes_bid')
-                    if yes_ask and float(yes_ask) > 0:
-                        yes_price_raw = yes_ask
-                    elif yes_bid and float(yes_bid) > 0:
-                        yes_price_raw = yes_bid
-            
-            # Try no_ask/no_bid (NO prices)
-            no_price_raw = market.get('no_ask')
-            if no_price_raw is None or float(no_price_raw) == 0:
-                no_bid = market.get('no_bid')
-                if no_bid and float(no_bid) > 0:
-                    no_price_raw = no_bid
-                else:
-                    # Try no_ask_dollars/no_bid_dollars
-                    no_ask_dollars = market.get('no_ask_dollars')
-                    if no_ask_dollars and float(no_ask_dollars) > 0:
-                        no_price_raw = float(no_ask_dollars) * 100
-                    else:
-                        no_bid_dollars = market.get('no_bid_dollars')
-                        if no_bid_dollars and float(no_bid_dollars) > 0:
-                            no_price_raw = float(no_bid_dollars) * 100
-            
-            yes_pct = None
-            no_pct = None
-            
-            # Extract YES price
-            if yes_price_raw is not None:
-                try:
-                    yes_val = float(yes_price_raw)
-                    # Kalshi API returns prices in cents (0-100)
-                    # If value > 1, it's in cents format, divide by 100 to get probability
-                    # If value <= 1, it's already a probability (0-1)
-                    if yes_val > 1:
-                        yes_pct = yes_val / 100.0
-                    else:
-                        yes_pct = yes_val
-                except (ValueError, TypeError):
-                    pass
-            
-            # Extract NO price
-            if no_price_raw is not None:
-                try:
-                    no_val = float(no_price_raw)
-                    # Kalshi API returns prices in cents (0-100)
-                    if no_val > 1:
-                        no_pct = no_val / 100.0
-                    else:
-                        no_pct = no_val
-                except (ValueError, TypeError):
-                    pass
-            
-            # If we have YES but not NO, calculate NO from YES
-            if yes_pct is not None and no_pct is None:
-                no_pct = 1.0 - yes_pct
-            # If we have NO but not YES, calculate YES from NO
-            elif no_pct is not None and yes_pct is None:
-                yes_pct = 1.0 - no_pct
-            # If we have both, they should sum to 1.0 (but normalize just in case)
-            elif yes_pct is not None and no_pct is not None:
-                # Normalize to ensure they sum to 1.0
-                total = yes_pct + no_pct
-                if total > 0:
-                    yes_pct = yes_pct / total
-                    no_pct = no_pct / total
-            # If we have neither, default to 50/50
-            elif yes_pct is None and no_pct is None:
-                yes_pct = 0.5
-                no_pct = 0.5
-            
-            # Normalize to ensure they sum to 1.0
-            total = yes_pct + no_pct
-            if total > 0:
-                yes_pct = yes_pct / total
-                no_pct = no_pct / total
-            else:
-                yes_pct = 0.5
-                no_pct = 0.5
-            
-            return yes_pct * 100, no_pct * 100
-        
-        # Helper function to format volume
+            yes_direct = to_probability(market.get('last_price'))
+            if yes_direct is None:
+                yes_direct = to_probability(market.get('last_price_dollars'))
+            yes_book = mid_or_single(
+                to_probability(market.get('yes_bid')),
+                to_probability(market.get('yes_ask'))
+            )
+            yes_prob = yes_direct if yes_direct is not None else yes_book
+
+            no_direct = to_probability(market.get('no_ask'))
+            if no_direct is None:
+                no_direct = to_probability(market.get('no_bid'))
+            no_book = mid_or_single(
+                to_probability(market.get('no_bid')),
+                to_probability(market.get('no_ask'))
+            )
+            no_prob = no_direct if no_direct is not None else no_book
+
+            if no_prob is None:
+                no_prob = mid_or_single(
+                    to_probability(market.get('no_bid_dollars')),
+                    to_probability(market.get('no_ask_dollars'))
+                )
+
+            if yes_prob is None and no_prob is None:
+                return None, None
+            if yes_prob is None:
+                yes_prob = 1.0 - no_prob
+            if no_prob is None:
+                no_prob = 1.0 - yes_prob
+
+            total = yes_prob + no_prob
+            if total <= 0:
+                return None, None
+
+            yes_prob = max(0.0, min(1.0, yes_prob / total))
+            no_prob = max(0.0, min(1.0, no_prob / total))
+            return yes_prob * 100.0, no_prob * 100.0
+
         def format_volume(vol):
-            """Format volume as currency string."""
-            if vol >= 1000000:
-                return f"${vol/1000000:.1f}M"
-            elif vol >= 1000:
-                return f"${vol/1000:.1f}K"
-            else:
-                return f"${vol:.0f}"
-        
-        # Process markets and group by series for "when will" and "how" events
-        when_events_by_series = defaultdict(list)
+            if vol >= 1_000_000:
+                return f"${vol/1_000_000:.1f}M"
+            if vol >= 1_000:
+                return f"${vol/1_000:.1f}K"
+            return f"${vol:.0f}"
+
         how_events_by_series = defaultdict(list)
-        regular_events = []
-        
-        # First pass: categorize markets and check if we have diverse types
-        price_range_markets = []
+        regular_events_by_series = defaultdict(list)
+
         for market in raw_markets:
             ticker = market.get('ticker') or market.get('event_ticker') or market.get('market_id', '')
             title = market.get('title') or market.get('event_title', '')
-            
-            if 'price range' in title.lower():
-                price_range_markets.append(market)
-        
-        # Check if we have non-price-range markets
-        has_diverse_markets = len(price_range_markets) < len(raw_markets)
-        logger.info(f"Market analysis: {len(raw_markets)} total, {len(price_range_markets)} price range, has_diverse={has_diverse_markets}")
-        
-        # Process markets
-        for market in raw_markets:
-            ticker = market.get('ticker') or market.get('event_ticker') or market.get('market_id', '')
-            series_ticker = ticker.split('-')[0] if '-' in ticker else ticker
-            title = market.get('title') or market.get('event_title', '')
-            
-            # Skip "price range" markets only if we have other types available
-            # If all markets are "price range", we'll use them (they're still real Kalshi data)
-            if 'price range' in title.lower() and has_diverse_markets:
+            title_lower = title.lower()
+
+            if not ticker:
                 continue
-            
-            # Check if this is a "when will" event
-            is_when_event = 'when will' in title.lower() or ('when' in title.lower() and 'hit' in title.lower())
-            
-            # Check if this is a "how high/low" event
-            is_how_event = 'how high' in title.lower() or 'how low' in title.lower()
-            
+
+            if 'price range' in title_lower and has_diverse_markets:
+                continue
+
+            # Explicitly drop "when will hit" events from this demo path.
+            if 'when will' in title_lower or ('when' in title_lower and 'hit' in title_lower):
+                continue
+
             volume = get_volume(market)
             yes_pct, no_pct = get_prices(market)
-            
-            # If prices are invalid (0/100 or 100/0), try to fetch ticker data for this market
-            # This handles cases where last_price=0 but market is still active
-            if (yes_pct == 0.0 and no_pct == 100.0) or (yes_pct == 100.0 and no_pct == 0.0) or (yes_pct == 50.0 and no_pct == 50.0):
-                try:
-                    ticker_data = await kalshi.fetch_ticker(ticker)
-                    if ticker_data:
-                        # Update volume from ticker if available
-                        ticker_volume = float(ticker_data.get('volume_24h', 0))
-                        if ticker_volume > volume:
-                            volume = ticker_volume
-                        
-                        # Update prices from ticker if available
-                        ticker_yes = float(ticker_data.get('yes_price', 0))
-                        ticker_no = float(ticker_data.get('no_price', 0))
-                        if ticker_yes > 0 and ticker_no > 0:
-                            yes_pct = ticker_yes * 100
-                            no_pct = ticker_no * 100
-                        elif ticker_yes > 0:
-                            yes_pct = ticker_yes * 100
-                            no_pct = (1.0 - ticker_yes) * 100
-                        elif ticker_no > 0:
-                            no_pct = ticker_no * 100
-                            yes_pct = (1.0 - ticker_no) * 100
-                except Exception as e:
-                    logger.debug(f"Could not fetch ticker for {ticker}: {e}")
-            
-            # Skip markets with invalid prices (0/100 or 100/0) - likely closed/settled markets
-            # But allow them if they're the only markets we have (real data is better than sample)
-            if (yes_pct == 0.0 and no_pct == 100.0) or (yes_pct == 100.0 and no_pct == 0.0):
-                # Only skip if we have other valid markets
-                if len(regular_events) + len(when_events_by_series) + len(how_events_by_series) > 0:
-                    logger.debug(f"Skipping market {ticker} - invalid prices (likely closed/settled)")
-                    continue
-                else:
-                    # Use default 50/50 if this is the only market type available
-                    logger.info(f"Using market {ticker} with invalid prices (only type available) - defaulting to 50/50")
-                    yes_pct = 50.0
-                    no_pct = 50.0
-            
-            # Log first market for debugging
-            if len(regular_events) == 0 and len(when_events_by_series) == 0 and len(how_events_by_series) == 0:
-                logger.info(f"Sample market data fields: {list(market.keys())[:20]}")
-                logger.info(f"Sample market volume: {volume}, yes_pct: {yes_pct}, no_pct: {no_pct}")
-                logger.info(f"Sample market ticker: {ticker}, title: {title}")
-                logger.info(f"Sample market raw values: last_price={market.get('last_price')}, last_price_dollars={market.get('last_price_dollars')}, liquidity_dollars={market.get('liquidity_dollars')}, no_ask={market.get('no_ask')}, no_ask_dollars={market.get('no_ask_dollars')}")
-            
-            # Extract threshold price from title or ticker
+            if yes_pct is None or no_pct is None:
+                continue
+
+            series_ticker = ticker.split('-')[0] if '-' in ticker else ticker
+            is_how_event = 'how high' in title_lower or 'how low' in title_lower
+
             threshold_price = None
-            import re
-            # First try title (for "Will Bitcoin be above $100,000" type events)
-            price_match = re.search(r'\$([\d,]+(?:\.\d+)?)', title)
-            if price_match:
-                threshold_price = float(price_match.group(1).replace(',', ''))
+            title_match = re.search(r'\$([\d,]+(?:\.\d+)?)', title)
+            if title_match:
+                threshold_price = float(title_match.group(1).replace(',', ''))
             else:
-                # For "how high/low" events, price is in ticker format: KXBTCMAXY-25-DEC31-249999.99
-                # Extract the last number after the last dash
-                ticker_parts = ticker.split('-')
-                if len(ticker_parts) > 0:
+                for part in reversed(ticker.split('-')):
                     try:
-                        # Last part should be the threshold price
-                        threshold_price = float(ticker_parts[-1])
-                    except (ValueError, IndexError):
-                        pass
-            
-            # Extract settlement date
-            settlement_date = market.get('expected_expiration_time') or market.get('settlement_date') or market.get('expiration_time')
-            
-            # Filter out events with settlement dates too far in the future (> 1 year from now)
+                        candidate = float(part.replace(',', ''))
+                        if candidate > 1000:
+                            threshold_price = candidate
+                            break
+                    except (TypeError, ValueError):
+                        continue
+
+            settlement_date = (
+                market.get('expected_expiration_time') or
+                market.get('settlement_date') or
+                market.get('expiration_time')
+            )
+
             if settlement_date:
                 try:
-                    if isinstance(settlement_date, str):
-                        dt = datetime.fromisoformat(settlement_date.replace('Z', '+00:00'))
-                    else:
-                        dt = settlement_date
-                    # Check if settlement is more than 1 year from now
-                    one_year_from_now = datetime.now(timezone.utc) + timedelta(days=365)
-                    if dt > one_year_from_now:
-                        logger.debug(f"Skipping market {ticker} - settlement date {settlement_date} is too far in the future")
+                    dt = datetime.fromisoformat(str(settlement_date).replace('Z', '+00:00'))
+                    if dt > now + timedelta(days=365):
                         continue
-                except Exception as e:
-                    logger.debug(f"Could not parse settlement date {settlement_date}: {e}")
-            
+                except Exception:
+                    pass
+
             market_data = {
                 'ticker': ticker,
                 'market_id': market.get('market_id') or ticker,
                 'title': title,
                 'series_ticker': series_ticker,
                 'volume': volume,
-                'yes_probability': yes_pct,
-                'no_probability': no_pct,
-                'yes_percentage': f"{yes_pct:.1f}%",
-                'no_percentage': f"{no_pct:.1f}%",
+                'yes_probability': round(yes_pct, 1),
+                'no_probability': round(no_pct, 1),
+                'yes_percentage': f"{round(yes_pct, 1)}%",
+                'no_percentage': f"{round(no_pct, 1)}%",
                 'settlement_date': settlement_date,
-                'threshold_price': threshold_price,
-                'raw_market': market
+                'threshold_price': threshold_price
             }
-            
-            if is_when_event:
-                when_events_by_series[series_ticker].append(market_data)
-            elif is_how_event:
+
+            if is_how_event:
                 how_events_by_series[series_ticker].append(market_data)
             else:
-                regular_events.append(market_data)
-        
-        # Process "when will" events - group by series and show top 2 by volume
-        when_events = []
-        for series_ticker, markets in when_events_by_series.items():
-            # Calculate total volume across ALL markets in series (not just displayed ones)
-            total_volume_all = sum(m['volume'] for m in markets)
-            
-            # Sort by date first (earliest first), then by volume descending
-            # This ensures we show dates in chronological order
-            def get_sort_date(mkt):
-                """Extract date for sorting."""
-                if not mkt['settlement_date']:
-                    return datetime.max
-                try:
-                    return datetime.fromisoformat(mkt['settlement_date'].replace('Z', '+00:00'))
-                except:
-                    return datetime.max
-            
-            # Sort by date, then take top 2 by volume
-            sorted_by_date = sorted(markets, key=get_sort_date)
-            # From date-sorted list, take top 2 by volume
-            sorted_markets = sorted(sorted_by_date, key=lambda x: x['volume'], reverse=True)[:2]
-            
-            # Check if all markets have the same date
-            unique_dates = set(get_sort_date(m) for m in markets)
-            
-            # Ensure we have markets with different dates - if top 2 have same date, get next one
-            if len(sorted_markets) >= 2:
-                date1 = get_sort_date(sorted_markets[0])
-                date2 = get_sort_date(sorted_markets[1])
-                if date1 == date2:
-                    # Check if ANY markets have different dates
-                    if len(unique_dates) == 1:
-                        # All markets have same date - show only top 1 to avoid duplicate labels
-                        sorted_markets = sorted_markets[:1]
-                        logger.info(f"All markets for {series_ticker} have same date ({date1}), showing single choice")
-                    else:
-                        # Find next market with different date
-                        for mkt in sorted_by_date:
-                            mkt_date = get_sort_date(mkt)
-                            if mkt_date != date1 and mkt not in sorted_markets:
-                                sorted_markets[1] = mkt
-                                break
-            
-            # Re-sort the selected markets by date to show in chronological order
-            sorted_markets = sorted(sorted_markets, key=get_sort_date)
-            
-            if sorted_markets:
-                # Use first market (earliest date) as base event
-                base_market = sorted_markets[0]
-                
-                # Create choices from selected markets (top 2 by volume, sorted by date)
-                choices = []
-                for mkt in sorted_markets:
-                    # Extract date from settlement_date for label - match Kalshi format "Before [Month Year]"
-                    date_label = None
-                    if mkt['settlement_date']:
-                        try:
-                            if isinstance(mkt['settlement_date'], str):
-                                dt = datetime.fromisoformat(mkt['settlement_date'].replace('Z', '+00:00'))
-                            else:
-                                dt = mkt['settlement_date']
-                            # Match Kalshi format: "Before June 2026" or "Before May 2026"
-                            date_label = dt.strftime("%B %Y")  # "June 2026" format
-                        except Exception as e:
-                            # Fallback: try to extract month/year from string
-                            date_str = mkt['settlement_date'][:10] if len(mkt['settlement_date']) >= 10 else mkt['settlement_date']
-                            try:
-                                dt = datetime.strptime(date_str, '%Y-%m-%d')
-                                date_label = dt.strftime("%B %Y")
-                            except:
-                                # Last resort: try to extract from title or ticker
-                                logger.warning(f"Could not parse settlement date {mkt['settlement_date']}: {e}")
-                                date_label = date_str[:7] if len(date_str) >= 7 else date_str
-                    
-                    if not date_label:
-                        # Skip this choice if we can't determine the date
-                        logger.warning(f"Skipping choice for market {mkt['ticker']} - no valid date")
-                        continue
-                    
-                    choices.append({
-                        'label': f"Before {date_label}",
-                        'market_ticker': mkt['ticker'],
-                        'event_ticker': series_ticker,
-                        'price_threshold': mkt['threshold_price'],
-                        'yes_percentage': mkt['yes_percentage'],
-                        'no_percentage': mkt['no_percentage'],
-                        'yes_probability': mkt['yes_probability'],
-                        'no_probability': mkt['no_probability'],
-                        'volume': mkt['volume'],
-                        'settlement_date': mkt['settlement_date']
-                    })
-                
-                # Use total volume across ALL markets in series (not just displayed ones)
-                # This represents the total trading volume for the entire "when will" event
-                total_volume = total_volume_all
-                
-                # Log for debugging probability issues
-                if len(choices) >= 2:
-                    logger.info(
-                        f"When will event probabilities - {series_ticker}",
-                        choice1_date=choices[0]['settlement_date'],
-                        choice1_prob=choices[0]['yes_probability'],
-                        choice2_date=choices[1]['settlement_date'],
-                        choice2_prob=choices[1]['yes_probability'],
-                        total_markets=len(markets),
-                        displayed_markets=len(sorted_markets),
-                        total_volume=total_volume
-                    )
-                
-                when_events.append({
-                    'event_ticker': series_ticker,
-                    'market_id': base_market['market_id'],
-                    'title': base_market['title'],
-                    'series_ticker': series_ticker,
-                    'category': 'Crypto',
-                    'yes_probability': base_market['yes_probability'],
-                    'no_probability': base_market['no_probability'],
-                    'yes_percentage': base_market['yes_percentage'],
-                    'no_percentage': base_market['no_percentage'],
-                    'volume_24h_usd': f"${total_volume:,.0f}",
-                    'volume_millions': format_volume(total_volume),
-                    'settlement_date': base_market['settlement_date'],
-                    'threshold_price': base_market['threshold_price'],
-                    'choices': choices,
-                    'is_how_event': False,
-                    'is_when_event': True
-                })
-        
-        # Process "how" events (how high/how low) - group by series and show top 2 with price diversity
+                regular_events_by_series[series_ticker].append(market_data)
+
         how_events = []
         for series_ticker, markets in how_events_by_series.items():
-            # Calculate total volume across ALL markets in series (not just displayed ones)
-            total_volume_all = sum(m['volume'] for m in markets)
-            
-            # Helper function to select markets with balanced price diversity
-            def select_diverse_markets(markets_list, min_price_diff_pct=0.25, max_price_diff_pct=0.75, ideal_price_diff_pct=0.50):
-                """
-                Select 2 markets with balanced price difference while maintaining good volume.
-                
-                Strategy:
-                1. Filter to markets with volume above 10% of total volume (or top 50% if many markets)
-                2. From filtered set, find pair with price difference in optimal range (50-100%)
-                3. Prefer pairs closer to ideal difference (default 75%)
-                4. Ensure minimum price difference (default 25% of lower threshold)
-                5. Fallback to top 2 by volume if no balanced pair found
-                """
-                if len(markets_list) < 2:
-                    return markets_list
-                
-                # Filter markets with valid threshold prices
-                valid_markets = [m for m in markets_list if m.get('threshold_price') is not None]
-                if len(valid_markets) < 2:
-                    # Fallback: use all markets if not enough have thresholds
-                    valid_markets = markets_list
-                
-                # Calculate volume threshold (top 50% or markets with >10% of total volume)
-                total_vol = sum(m['volume'] for m in valid_markets)
-                if len(valid_markets) > 4:
-                    # For many markets, use top 50% by volume
-                    vol_sorted = sorted(valid_markets, key=lambda x: x['volume'], reverse=True)
-                    vol_threshold = vol_sorted[len(vol_sorted) // 2]['volume']
-                    filtered = [m for m in valid_markets if m['volume'] >= vol_threshold]
+            if not markets:
+                continue
+
+            markets_sorted = sorted(markets, key=lambda x: x['volume'], reverse=True)
+            primary = markets_sorted[0]
+            secondary = None
+            for candidate in markets_sorted[1:]:
+                if (
+                    candidate.get('threshold_price') is not None and
+                    primary.get('threshold_price') is not None and
+                    abs(candidate['threshold_price'] - primary['threshold_price']) >= 1000
+                ):
+                    secondary = candidate
+                    break
+
+            if secondary is None and len(markets_sorted) > 1:
+                secondary = markets_sorted[1]
+
+            selected = [primary] + ([secondary] if secondary else [])
+            selected = sorted(
+                selected,
+                key=lambda x: x.get('threshold_price') if x.get('threshold_price') is not None else float('inf')
+            )
+
+            choices = []
+            for mkt in selected:
+                threshold = mkt.get('threshold_price')
+                price_str = f"${threshold:,.0f}" if threshold is not None else "Unknown"
+                if 'how high' in primary['title'].lower():
+                    label = f"{price_str} or above"
                 else:
-                    # For few markets, use markets with >10% of total volume
-                    min_vol = total_vol * 0.1
-                    filtered = [m for m in valid_markets if m['volume'] >= min_vol]
-                
-                # If filtering removed too many, use top markets by volume
-                if len(filtered) < 2:
-                    filtered = sorted(valid_markets, key=lambda x: x['volume'], reverse=True)[:min(8, len(valid_markets))]
-                
-                # Find pair with balanced price difference (prefer 50-100% range)
-                best_pair = None
-                best_score = 0
-                
-                for i, m1 in enumerate(filtered):
-                    for m2 in filtered[i+1:]:
-                        thresh1 = m1.get('threshold_price', 0)
-                        thresh2 = m2.get('threshold_price', 0)
-                        if thresh1 == 0 or thresh2 == 0:
-                            continue
-                        
-                        low_thresh = min(thresh1, thresh2)
-                        high_thresh = max(thresh1, thresh2)
-                        diff_pct = (high_thresh - low_thresh) / low_thresh
-                        
-                        # Check if difference is in acceptable range
-                        if diff_pct >= min_price_diff_pct and diff_pct <= max_price_diff_pct:
-                            # Score: combine volume with preference for ideal difference
-                            combined_vol = m1['volume'] + m2['volume']
-                            # Prefer pairs closer to ideal difference (e.g., 75%)
-                            diff_score = 1.0 - abs(diff_pct - ideal_price_diff_pct) / ideal_price_diff_pct
-                            # Weight: 70% volume, 30% difference quality
-                            score = (combined_vol * 0.7) + (diff_score * combined_vol * 0.3)
-                            
-                            if score > best_score:
-                                best_score = score
-                                best_pair = (m1, m2)
-                
-                # If found balanced pair, return it
-                if best_pair:
-                    return list(best_pair)
-                
-                # Fallback: if no balanced pair, try to find any pair with minimum difference
-                best_pair = None
-                max_diff = 0
-                for i, m1 in enumerate(filtered):
-                    for m2 in filtered[i+1:]:
-                        thresh1 = m1.get('threshold_price', 0)
-                        thresh2 = m2.get('threshold_price', 0)
-                        if thresh1 == 0 or thresh2 == 0:
-                            continue
-                        
-                        diff = abs(thresh1 - thresh2)
-                        min_thresh = min(thresh1, thresh2)
-                        
-                        if min_thresh > 0 and diff >= min_thresh * min_price_diff_pct:
-                            if diff > max_diff:
-                                max_diff = diff
-                                best_pair = (m1, m2)
-                
-                if best_pair:
-                    return list(best_pair)
-                
-                # Final fallback: return top 2 by volume
-                return sorted(valid_markets, key=lambda x: x['volume'], reverse=True)[:2]
-            
-            # Select markets with price diversity
-            sorted_markets = select_diverse_markets(markets)
-            
-            # Sort selected markets by threshold price (ascending) to ensure consistent order
-            if sorted_markets:
-                sorted_markets = sorted(sorted_markets, key=lambda x: x.get('threshold_price', 0))
-            
-            if sorted_markets:
-                base_market = sorted_markets[0]
-                choices = []
-                for mkt in sorted_markets:
-                    # Extract price threshold for label
-                    price_str = f"${mkt['threshold_price']:,.0f}" if mkt['threshold_price'] else "Unknown"
-                    if 'how high' in base_market['title'].lower():
-                        label = f"{price_str} or above"
-                    else:
-                        label = f"Below {price_str}"
-                    
-                    choices.append({
-                        'label': label,
-                        'market_ticker': mkt['ticker'],
-                        'event_ticker': series_ticker,
-                        'price_threshold': mkt['threshold_price'],
-                        'yes_percentage': mkt['yes_percentage'],
-                        'no_percentage': mkt['no_percentage'],
-                        'yes_probability': mkt['yes_probability'],
-                        'no_probability': mkt['no_probability'],
-                        'volume': mkt['volume']
-                    })
-                
-                # Use total volume across all markets in series
-                total_volume = total_volume_all
-                
-                how_events.append({
+                    label = f"Below {price_str}"
+                choices.append({
+                    'label': label,
+                    'market_ticker': mkt['ticker'],
                     'event_ticker': series_ticker,
-                    'market_id': base_market['market_id'],
-                    'title': base_market['title'],
-                    'series_ticker': series_ticker,
-                    'category': 'Crypto',
-                    'yes_probability': base_market['yes_probability'],
-                    'no_probability': base_market['no_probability'],
-                    'yes_percentage': base_market['yes_percentage'],
-                    'no_percentage': base_market['no_percentage'],
-                    'volume_24h_usd': f"${total_volume:,.0f}",
-                    'volume_millions': format_volume(total_volume),
-                    'settlement_date': base_market['settlement_date'],
-                    'threshold_price': base_market['threshold_price'],
-                    'choices': choices,
-                    'is_how_event': True,
-                    'is_when_event': False
+                    'price_threshold': threshold,
+                    'yes_percentage': mkt['yes_percentage'],
+                    'no_percentage': mkt['no_percentage'],
+                    'yes_probability': mkt['yes_probability'],
+                    'no_probability': mkt['no_probability'],
+                    'volume': mkt['volume']
                 })
-        
-        # Process regular events (not "how" or "when")
+
+            total_volume = sum(m['volume'] for m in markets)
+            how_events.append({
+                'event_ticker': series_ticker,
+                'market_id': primary['market_id'],
+                'title': primary['title'],
+                'series_ticker': series_ticker,
+                'category': 'Crypto',
+                'yes_probability': primary['yes_probability'],
+                'no_probability': primary['no_probability'],
+                'yes_percentage': primary['yes_percentage'],
+                'no_percentage': primary['no_percentage'],
+                'volume_24h_usd': f"${total_volume:,.0f}",
+                'volume_millions': format_volume(total_volume),
+                'settlement_date': primary['settlement_date'],
+                'days_until_settlement': None,
+                'threshold_price': primary['threshold_price'],
+                'choices': choices,
+                'is_how_event': True,
+                'is_when_event': False,
+                '_sort_volume': total_volume
+            })
+
         simple_events = []
-        for event in regular_events:
-            title_lower = event['title'].lower()
-            if 'how high' not in title_lower and 'how low' not in title_lower and 'when will' not in title_lower:
-                simple_events.append({
-                    'event_ticker': event['ticker'],
-                    'market_id': event['market_id'],
-                    'title': event['title'],
-                    'series_ticker': event['series_ticker'],
-                    'category': 'Crypto',
-                    'yes_probability': event['yes_probability'],
-                    'no_probability': event['no_probability'],
-                    'yes_percentage': event['yes_percentage'],
-                    'no_percentage': event['no_percentage'],
-                    'volume_24h_usd': f"${event['volume']:,.0f}",
-                    'volume_millions': format_volume(event['volume']),
-                    'settlement_date': event['settlement_date'],
-                    'threshold_price': event['threshold_price'],
-                    'choices': [],
-                    'is_how_event': False,
-                    'is_when_event': False
-                })
-        
-        # Combine all events and sort by total volume
-        all_events = simple_events + how_events + when_events
-        
-        logger.info(f"Event counts - simple: {len(simple_events)}, how: {len(how_events)}, when: {len(when_events)}, total: {len(all_events)}")
-        
-        # If we filtered out all events, log but don't fall back to sample data
-        # Instead, we should have included "price range" markets if they were the only type
-        if len(all_events) == 0:
-            logger.warning("No events after filtering - this shouldn't happen if filtering logic is correct")
-            logger.warning(f"regular_events count: {len(regular_events)}, when_events_by_series count: {sum(len(v) for v in when_events_by_series.values())}, how_events_by_series count: {sum(len(v) for v in how_events_by_series.values())}")
-        
-        # Sort by volume (extract from volume_24h_usd string)
-        def get_sort_volume(event):
-            vol_str = event.get('volume_24h_usd', '$0').replace('$', '').replace(',', '')
-            try:
-                return float(vol_str)
-            except:
-                return 0
-        
-        all_events.sort(key=get_sort_volume, reverse=True)
-        
-        # Limit results
+        for _, markets in regular_events_by_series.items():
+            if not markets:
+                continue
+            top = max(markets, key=lambda x: x['volume'])
+            simple_events.append({
+                'event_ticker': top['ticker'],
+                'market_id': top['market_id'],
+                'title': top['title'],
+                'series_ticker': top['series_ticker'],
+                'category': 'Crypto',
+                'yes_probability': top['yes_probability'],
+                'no_probability': top['no_probability'],
+                'yes_percentage': top['yes_percentage'],
+                'no_percentage': top['no_percentage'],
+                'volume_24h_usd': f"${top['volume']:,.0f}",
+                'volume_millions': format_volume(top['volume']),
+                'settlement_date': top['settlement_date'],
+                'days_until_settlement': None,
+                'threshold_price': top['threshold_price'],
+                'choices': [],
+                'is_how_event': False,
+                'is_when_event': False,
+                '_sort_volume': top['volume']
+            })
+
+        all_events = simple_events + how_events
+        all_events.sort(key=lambda e: e.get('_sort_volume', 0), reverse=True)
         events = all_events[:limit]
-        
-        logger.info(f"Returning {len(events)} events from Kalshi")
-        
+        for event in events:
+            event.pop('_sort_volume', None)
+
+        if not events:
+            events = get_sample_events()[:limit]
+
+        app.state.btc_top_volume_cache = {
+            "timestamp": now,
+            "events": events
+        }
+
         return {
             "status": "success",
             "count": len(events),
             "events": events
         }
-        
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to fetch events from Kalshi: {e}", exc_info=True)
-        # Fallback to sample data on any error
-        logger.warning("Falling back to sample data due to error")
-        try:
-            sample_events = get_sample_events()
-            return {
-                "status": "success",
-                "count": len(sample_events[:limit]),
-                "events": sample_events[:limit]
-            }
-        except:
-            # If even sample data fails, return empty list
-            return {
-                "status": "success",
-                "count": 0,
-                "events": []
-            }
+        sample_events = get_sample_events()[:limit]
+        app.state.btc_top_volume_cache = {
+            "timestamp": now,
+            "events": sample_events
+        }
+        return {
+            "status": "success",
+            "count": len(sample_events),
+            "events": sample_events
+        }
 
 
 @app.get("/kalshi/position-check", response_model=PositionCheckResponse)
@@ -1121,6 +717,7 @@ async def check_position(
 async def get_protection_tiers(
     market_id: str = Query(..., description="Kalshi market ID"),
     event_ticker: str = Query(..., description="Event ticker"),
+    choice_ticker: Optional[str] = Query(None, description="Specific selected market ticker"),
     threshold_price: float = Query(..., description="Threshold price X"),
     expiry_date: str = Query(..., description="Expiry date (YYYY-MM-DD)"),
     yes_stake_usd: Optional[float] = Query(None, description="YES stake"),
@@ -1152,8 +749,9 @@ async def get_protection_tiers(
             )
         
         # Parse event
+        resolved_ticker = (choice_ticker or event_ticker or market_id).strip()
         event_dict = {
-            "ticker": event_ticker,
+            "ticker": resolved_ticker,
             "market_id": market_id,
             "threshold_price": threshold_price,
             "expected_expiration_time": expiry_date

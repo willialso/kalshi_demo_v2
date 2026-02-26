@@ -11,17 +11,34 @@ export default function EventCard({ event, onProtect, isHedged = false, hedgeDat
   const isMultiChoiceEvent = event.is_how_event || event.is_when_event || (event.choices && event.choices.length > 0);
   const choices = event.choices || [];
   
-  // Get YES/NO percentages for regular events
-  const yesPercent = event.yes_percentage || event.yes_probability || '50%';
-  const noPercent = event.no_percentage || event.no_probability || '50%';
-  
-  // Parse percentages to numbers for calculations
-  const yesPercentNum = parseFloat(yesPercent.toString().replace('%', '')) || 50;
-  const noPercentNum = parseFloat(noPercent.toString().replace('%', '')) || 50;
+  const toProbabilityNumber = (rawProbability, rawPercentage) => {
+    if (rawProbability !== null && rawProbability !== undefined && rawProbability !== '') {
+      const n = Number(rawProbability);
+      if (!Number.isNaN(n)) return n;
+    }
+    if (typeof rawPercentage === 'string' && rawPercentage.trim()) {
+      const n = Number(rawPercentage.replace('%', '').trim());
+      if (!Number.isNaN(n)) return n;
+    }
+    return null;
+  };
+
+  const formatProbabilityLabel = (probabilityNumber) => {
+    if (probabilityNumber === null || probabilityNumber === undefined || Number.isNaN(probabilityNumber)) {
+      return '--';
+    }
+    return `${probabilityNumber.toFixed(1)}%`;
+  };
+
+  // Get YES/NO percentages for regular events (fail-closed, no synthetic 50/50 fallback).
+  const yesPercentNum = toProbabilityNumber(event.yes_probability, event.yes_percentage);
+  const noPercentNum = toProbabilityNumber(event.no_probability, event.no_percentage);
+  const yesPercent = formatProbabilityLabel(yesPercentNum);
+  const noPercent = formatProbabilityLabel(noPercentNum);
   
   // Calculate payout amounts (like Kalshi shows: $100 → $X)
-  const yesPayout = yesPercentNum > 0 ? Math.round(100 / (yesPercentNum / 100)) : 0;
-  const noPayout = noPercentNum > 0 ? Math.round(100 / (noPercentNum / 100)) : 0;
+  const yesPayout = yesPercentNum && yesPercentNum > 0 ? Math.round(100 / (yesPercentNum / 100)) : null;
+  const noPayout = noPercentNum && noPercentNum > 0 ? Math.round(100 / (noPercentNum / 100)) : null;
 
   const formatVolume = (volume) => {
     if (!volume) return '';
@@ -169,10 +186,8 @@ export default function EventCard({ event, onProtect, isHedged = false, hedgeDat
           /* For multi-choice events ("how" or "when will"): Show choices with label left, buttons right */
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             {choices.map((choice, index) => {
-              const choiceYesPercent = parseFloat(choice.yes_percentage?.replace('%', '') || '0');
-              const choiceNoPercent = parseFloat(choice.no_percentage?.replace('%', '') || '0');
-              const choiceYesPayout = choiceYesPercent > 0 ? Math.round(100 / (choiceYesPercent / 100)) : 0;
-              const choiceNoPayout = choiceNoPercent > 0 ? Math.round(100 / (choiceNoPercent / 100)) : 0;
+              const choiceYesPercent = toProbabilityNumber(choice.yes_probability, choice.yes_percentage);
+              const choiceYesPercentLabel = formatProbabilityLabel(choiceYesPercent);
               
               return (
                 <div key={index} style={{
@@ -212,7 +227,7 @@ export default function EventCard({ event, onProtect, isHedged = false, hedgeDat
                       minWidth: '45px',
                       textAlign: 'center'
                     }}>
-                      {choice.yes_percentage}
+                      {choiceYesPercentLabel}
                     </span>
                   </div>
 
@@ -375,7 +390,9 @@ export default function EventCard({ event, onProtect, isHedged = false, hedgeDat
                 color: '#6b7280',
                 marginTop: '0.125rem'
               }}>
-                $100 → <span style={{ color: '#059669', fontWeight: 600 }}>${yesPayout.toLocaleString()}</span>
+                {yesPayout !== null
+                  ? <>$100 → <span style={{ color: '#059669', fontWeight: 600 }}>${yesPayout.toLocaleString()}</span></>
+                  : 'Payout unavailable'}
               </span>
             </button>
 
@@ -425,7 +442,9 @@ export default function EventCard({ event, onProtect, isHedged = false, hedgeDat
                 color: '#6b7280',
                 marginTop: '0.125rem'
               }}>
-                $100 → <span style={{ color: '#059669', fontWeight: 600 }}>${noPayout.toLocaleString()}</span>
+                {noPayout !== null
+                  ? <>$100 → <span style={{ color: '#059669', fontWeight: 600 }}>${noPayout.toLocaleString()}</span></>
+                  : 'Payout unavailable'}
               </span>
             </button>
           </div>

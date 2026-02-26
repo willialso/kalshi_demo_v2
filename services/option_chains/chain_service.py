@@ -275,15 +275,14 @@ class OptionChainService:
             
             # Build option chains
             chains = []
+            try:
+                spot_ticker = await connector.fetch_ticker('BTC-USD')
+                shared_underlying_price = spot_ticker['last']
+            except Exception:
+                shared_underlying_price = Decimal('0')
+
             for expiry_date_obj, insts in chains_by_expiry.items():
                 contracts = []
-                
-                # Get underlying price
-                try:
-                    ticker = await connector.fetch_ticker('BTC-USD')
-                    underlying_price = ticker['last']
-                except:
-                    underlying_price = Decimal('0')
                 
                 # Prepare contract data for parallel fetching
                 contract_data = []
@@ -329,15 +328,13 @@ class OptionChainService:
                 
                 # Fetch all tickers and orderbooks in parallel with concurrency control
                 # Use semaphore to limit concurrent requests (respect rate limits)
-                # Deribit rate limit: ~20 req/s, but we're hitting limits
-                # Reduce to 5 concurrent requests and add delay between batches
-                semaphore = asyncio.Semaphore(10)  # Increased from 5 to 10 for faster parallel fetching
+                semaphore = asyncio.Semaphore(16)
                 
                 async def fetch_contract_data(data):
                     """Fetch ticker and orderbook for a single contract."""
                     async with semaphore:
-                        # Rate limiting: Small delay per contract to avoid hitting Deribit limits
-                        await asyncio.sleep(0.05)  # 50ms delay per request
+                        # Small jitter to avoid bursty request spikes.
+                        await asyncio.sleep(0.01)
                         
                         symbol = data['symbol']
                         strike = data['strike']
@@ -436,8 +433,7 @@ class OptionChainService:
                 
                 # Fetch contracts in smaller batches to avoid rate limits
                 if contract_data:
-                    # DEMO OPTIMIZATION: Increased batch size and reduced delays for faster performance
-                    batch_size = 20  # Process 20 contracts at a time (increased from 10)
+                    batch_size = 24
                     logger.info(f"Fetching {len(contract_data)} Deribit option contracts in batches of {batch_size}...")
                     contract_results = []
                     
@@ -449,9 +445,9 @@ class OptionChainService:
                         )
                         contract_results.extend(batch_results)
                         
-                        # Add delay between batches to avoid rate limits
+                        # Brief pause between batches to stay below burst limits.
                         if i + batch_size < len(contract_data):
-                            await asyncio.sleep(0.2)  # 200ms delay between batches
+                            await asyncio.sleep(0.05)
                     
                     # Filter out None results and exceptions
                     for result in contract_results:
@@ -465,7 +461,7 @@ class OptionChainService:
                     chain = OptionChain(
                         expiry_date=expiry_date_obj,
                         contracts=contracts,
-                        underlying_price=underlying_price,
+                        underlying_price=shared_underlying_price,
                         exchange='deribit'
                     )
                     chains.append(chain)
